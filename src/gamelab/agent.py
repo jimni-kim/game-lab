@@ -43,7 +43,7 @@ from .adapters.generated import GeneratedAdapter
 from .adapters.kit import KitAdapter
 from .carry import Carrier
 from .checker import CHOICE, NOUL, Check
-from .contracts import Budget, GoalSpec, NeedObservation, Observation, Outcome
+from .contracts import CHOICE_KINDS, STORY, Budget, GoalSpec, NeedObservation, Observation, Outcome
 from .execution import TAP_MS
 from .families import state_id
 from .model import Model, Msg, TurnRequest, TurnResult
@@ -191,12 +191,12 @@ NOT_YET = "not_yet"
 # how such choices are to be made (PLAN §27, session T)
 CHOICE = "choice"
 # how long the person is waited for when asked which of several things offered to take, before the model's own pick
-# is sent
-PICK_WAIT_S = 45.0
-# the kinds of such a choice (`direct.PICK_KINDS`) the person is asked of: an offer of rewards. A way on a map or a
-# shop's goods come up too often to wait for an answer at each; they are kept with the record all the same. How
-# much of where the run stood is kept with a choice, and how many of the screens after it
-PICKS_ASKED, PICK_STANDING, PICK_THEN = frozenset({"reward"}), 240, 3
+# is sent; and when asked of a story's choice that cannot be taken back, before the work is handed back there
+PICK_WAIT_S, CHOICE_WAIT_S = 45.0, 120.0
+# how the person's answer leaves choices to the agent from then on (`Leave`): those of the kind asked of, or all
+LEAVE_KIND, LEAVE_ALL = "kind", "all"
+# how much of where the run stood is kept with a choice, and how many of the screens after it
+PICK_STANDING, PICK_THEN = 240, 3
 # why a level of levels counted up to one ended without a result screen: the model read a number past the one the
 # part began at (a floor, a day; `Agent.counting`)
 COUNTED = "counted_on"
@@ -234,6 +234,27 @@ class Watch(Protocol):
     async def sending(self, number: int, action: dict[str, Any], state: dict[str, Any], sent: dict[str, Any],
                       observed_s: float) -> None: ...
     async def sent(self) -> None: ...
+
+
+class Leave:
+    """Which kinds of choice that cannot be taken back (`contracts.CHOICE_KINDS`) the person left to the agent: one
+    for every part of a work (2026-12-01, the person: whoever is asked says there whether to go on being asked).
+    Of a kind not left the person is asked each time, where someone watches the work. A kind is left by the
+    request (`GoalSpec.left`), by the person's answer when asked (that kind, or all of them), or by no answer in
+    time: someone who is not there is not waited for at every offer. A story's choice is never left by silence:
+    with no answer the work is handed back there. What was asked and answered is counted for the work's record
+    (`account`; `left` says how each kind came to be left)."""
+
+    def __init__(self, kinds: Any = ()) -> None:
+        self.kinds: set[str] = set()
+        self.account: dict[str, Any] = {"asked": 0, "answered": 0, "left": {}}
+        self.leave(kinds, "request")
+
+    def leave(self, kinds: Any, by: str) -> None:
+        for kind in kinds:
+            if kind in CHOICE_KINDS and kind not in self.kinds:
+                self.kinds.add(kind)
+                self.account["left"][kind] = by
 
 
 def progress(watch: Any, what: str, **facts: Any) -> None:
@@ -317,7 +338,7 @@ class Agent:
                  writer: Model | None = None, direct: bool = True, light: Any = None, onward: bool = False,
                  notes: Any = "", anew: bool = False, game: str | None = None, book: routine.Book | None = None,
                  task: str | None = None, wait: bool = False, way: str | None = None, counting: int | None = None,
-                 research: bool = False, review: bool = False, turn: Any = None) -> None:
+                 research: bool = False, review: bool = False, turn: Any = None, leave: Leave | None = None) -> None:
         # whether a work the model played by its own inputs is looked back on once it ends (PLAN §27 M11,
         # `review`), and the input tokens that spent (kept apart from the board's budget, as looking up is)
         self.reviewing = review
@@ -348,6 +369,8 @@ class Agent:
         # the game's routines (`routine`): the steps kept of its screens between levels, sent again by code. The
         # work's own book when it has parts, so that what one part learned the next can send
         self.book = book if book is not None else routine.Book()
+        # the kinds of choice the person left to the agent, one for every part of a work as the book is
+        self.leave = leave if leave is not None else Leave(goal.left)
         # the stretch of the model's own play now going on, as the routine sees it (`_stretch`)
         self.stretch: dict[str, Any] = {}
         # more levels follow this one (`work`): a level shown ended before any move here is passed for the next
@@ -484,6 +507,8 @@ class Agent:
         # whether the person was already asked about the things offered on the screens now shown (`pick`)
         self.picking = False
         self.picked: tuple[str, str | None] | None = None
+        # the options of the story's choice the person answered when asked, while that choice stands
+        self.choosing: frozenset[str] | None = None
         # where the last move's time went (`_remember`), and what its result's reading by code took (`_read_code`)
         self.timing: dict[str, Any] | None = None
         self.timing_from = 0.0
@@ -2960,7 +2985,7 @@ class Agent:
             # what the page under the picture says stands in view, where there is a page (PLAN §27, M2)
             outline = await self._outline()
             try:
-                answer = await self._asking(player.ask(before, self.surface.kinds, self.goal.to_json(), left, moving,
+                answer = await self._asking(player.ask(before, self.surface.kinds, self._goal_told(), left, moving,
                                                        outline=outline,
                                                        onward=between, been_here=been,
                                                        anew=self._before_own() and not self._errand(),
@@ -3083,28 +3108,56 @@ class Agent:
             if choice is not None:
                 # the story asks the player to choose (PLAN §27, session T): a choice that cannot be taken back is
                 # made only as the person said such choices are to be made; where they said nothing the input is
-                # not sent and the work is handed back with what is asked and the options
+                # not sent and the work is handed back with what is asked and the options. Where someone watches
+                # the work the person is asked first (2026-12-01, the person): their answer is what is pressed,
+                # and they may leave such choices to the agent from then on (`Leave`)
                 made = {**choice, "at_input": self.used + 1, **({"as_asked": self.goal.choices} if self.goal.choices else {})}
-                if choice["lasting"] and not self.goal.choices:
-                    self.found["choice"] = {**made, "sent": False}
-                    raise _End(Outcome.STOPPED, CHOICE, (
-                        f"the story asks: {choice['asks'] or player.situation} Options: {' / '.join(choice['options'])}. "
-                        "Nothing was chosen: the choice cannot be taken back and the request does not say how such "
-                        "choices are to be made")[:500])
+                # (the options by their letters and digits: a model does not spell them the same at every look)
+                options = frozenset("".join(letter for letter in option.casefold() if letter.isalnum())
+                                    for option in choice["options"])
+                if self.choosing is not None and not self.choosing & options:
+                    # another choice than the one the person answered: their answer is not for this one, and the
+                    # model, which was still shown it, is asked again without it
+                    self.choosing, player.person_said = None, None
+                    continue
+                answered = player.person_said if self.choosing is not None else None
+                if choice["lasting"] and not self.goal.choices and not answered and STORY not in self.leave.kinds:
+                    said = await self._ask_person({**choice, "kind": STORY}, CHOICE_WAIT_S)
+                    if said:
+                        self.choosing = options
+                        player.person_said = {"asked": choice["asks"], "options": choice["options"], "answer": said}
+                        player.history.append({"action": {"kind": direct.WAIT}, "sent_by": "program", "not_taken": (
+                            "the person was asked how to choose and answered (`person_said`): your input was not "
+                            "sent, press the option they said")})
+                        continue
+                    if STORY not in self.leave.kinds:
+                        self.found["choice"] = {**made, "sent": False}
+                        raise _End(Outcome.STOPPED, CHOICE, (
+                            f"the story asks: {choice['asks'] or player.situation} Options: {' / '.join(choice['options'])}. "
+                            "Nothing was chosen: the choice cannot be taken back and the request does not say how such "
+                            "choices are to be made")[:500])
+                if answered:
+                    made["person_said"] = answered["answer"]
+                elif choice["lasting"] and not self.goal.choices:
+                    # the person left such choices to the agent: the model's own
+                    made["left_by"] = self.leave.account["left"].get(STORY)
                 self.found.setdefault("choices", []).append(made)
             pick = answer.get("pick")
-            if pick is None:
-                self.picking, player.person_said = False, None
+            if pick is None and choice is None:
+                self.picking, self.choosing, player.person_said = False, None, None
+            elif pick is None:
+                self.picking = False
             elif pick["taking"] and self.picking and player.person_said and player.picks:
                 # the answer after the person's word: what was then taken is kept with what was asked
                 player.picks[-1]["taken"] = pick["picked"]
             elif pick["taking"] and (not self.picking or (pick["kind"], pick["picked"]) != self.picked):
                 # one of several things is about to be taken and cannot be given back (PLAN §27 M11): what stood
-                # to choose from and what each was foreseen to lead to is kept with the work's record. Where it is
-                # a reward and someone watches the work, the person is asked (2026-11-24, the person), once for
-                # the screens of one offer; with no answer in time, or no one to ask, the model's own pick is sent
+                # to choose from and what each was foreseen to lead to is kept with the work's record. Where
+                # someone watches the work and the person did not leave choices of this kind to the agent
+                # (`Leave`), the person is asked (2026-11-24, the person), once for the screens of one offer; with
+                # no answer in time, or no one to ask, the model's own pick is sent
                 first, self.picking, self.picked = not self.picking, True, (pick["kind"], pick["picked"])
-                said = await self._ask_person(pick) if first and pick["kind"] in PICKS_ASKED else None
+                said = await self._ask_person(pick, PICK_WAIT_S) if first else None
                 read = player.fight.account["hp"]
                 self.found["picks"] = player.picks
                 player.picks.append({**pick, "at_input": self.used + 1, "question": player.questions,
@@ -3358,18 +3411,50 @@ class Agent:
                 and player.questions > player.picks[-1]["question"]:
             then.append(player.situation)
 
-    async def _ask_person(self, pick: dict[str, Any]) -> str | None:
-        """What the person answers when asked which of the things offered to take; None when no one watches the
-        work in a way that can be asked (`Watch` with `pick`), or no answer came in `PICK_WAIT_S`."""
+    def _goal_told(self) -> dict[str, Any]:
+        """The goal as the model playing is told it: with the kinds of choice left to it as they stand now, by the
+        request or by what the person said when asked (`Leave`)."""
+        return {**self.goal.to_json(), **({"left": sorted(self.leave.kinds)} if self.leave.kinds else {})}
+
+    async def _ask_person(self, asked: dict[str, Any], wait_s: float) -> str | None:
+        """What the person answers when asked which of the things offered to take, or how to choose in a story
+        (`asked["kind"]`, one of `CHOICE_KINDS`); None when they left choices of that kind to the agent, when no one
+        watches the work in a way that can be asked (`Watch` with `pick`), or when no answer came in `wait_s`. The
+        watcher answers with the person's words, or with `{"answer": words or None, "leave": "kind" | "all"}` when
+        the person also said to stop asking: of that kind of choice, or of all of them. With no answer in time
+        the kind is left too (a story's choice is not: the caller hands the work back there). A work stopped
+        while the person is waited for ends there, not after the wait (2026-12-01, 7Days!: a stop at a story's
+        choice was not heard for the whole wait)."""
+        kind, leave = asked["kind"], self.leave
         ask = getattr(self.watch, "pick", None)
-        if ask is None:
+        if ask is None or kind in leave.kinds:
             return None
+        self.found["asked"] = leave.account
+        leave.account["asked"] += 1
+        asking = asyncio.ensure_future(ask({**asked, "unanswered": "handed_back" if kind == STORY else "own"}))
+        stopped = asyncio.ensure_future(self.cancel.wait()) if self.cancel is not None else None
         try:
-            said = await asyncio.wait_for(ask(pick), PICK_WAIT_S)
+            await asyncio.wait({asking} | ({stopped} if stopped is not None else set()), timeout=wait_s,
+                               return_when=asyncio.FIRST_COMPLETED)
+            said = asking.result() if asking.done() and not asking.cancelled() else None
         except Exception as error:
             log.info("the person gave no answer on what to take: %s", type(error).__name__)
-            return None
-        return said.strip()[:300] if isinstance(said, str) and said.strip() else None
+            said = None
+        finally:
+            for waited in (asking, stopped):
+                if waited is not None and not waited.done():
+                    waited.cancel()
+        self._check_stops()
+        if isinstance(said, dict):
+            if said.get("leave") in (LEAVE_KIND, LEAVE_ALL):
+                leave.leave(CHOICE_KINDS if said["leave"] == LEAVE_ALL else (kind,), "person")
+            said = said.get("answer")
+        words = said.strip()[:300] if isinstance(said, str) and said.strip() else None
+        if words:
+            leave.account["answered"] += 1
+        elif kind != STORY:
+            leave.leave((kind,), "unanswered")
+        return words
 
     async def _fight_turn(self, before: bytes, moving: list[list[int]], looked: float) -> bool:
         """A turn of a card fight (PLAN §27 M10, §36 E7): read by the model in one question (`fight.Fight.read`),
@@ -3836,7 +3921,8 @@ async def play(surface: Any, model: Model, family_id: str | None, *, goal: GoalS
                writer: Model | None = None, direct: bool = True, light: Any = None, onward: bool = False,
                notes: Any = "", anew: bool = False, game: str | None = None, book: routine.Book | None = None,
                task: str | None = None, wait: bool = False, way: str | None = None, counting: int | None = None,
-               research: bool = False, review: bool = False, turn: Any = None, **ignored: Any) -> tuple[Run, dict[str, Any]]:
+               research: bool = False, review: bool = False, turn: Any = None, leave: Leave | None = None,
+               **ignored: Any) -> tuple[Run, dict[str, Any]]:
     """One game from its first screen to its end: the whole game as one `Run`, and how it was read (the
     adapter, the looks, the model's questions and what the game was found to be). `writer`, when given, is
     asked to write the adapters and `model` everything else; `light` (a `checker`), to name single cells a
@@ -3845,4 +3931,4 @@ async def play(surface: Any, model: Model, family_id: str | None, *, goal: GoalS
                        hint=hint, watch=watch, cancel=cancel, accept_consent=accept_consent, writer=writer,
                        direct=direct, light=light, onward=onward, notes=notes, anew=anew, game=game, book=book,
                        task=task, wait=wait, way=way, counting=counting, research=research,
-                       review=review, turn=turn).run()
+                       review=review, turn=turn, leave=leave).run()

@@ -13,7 +13,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from PIL import Image, ImageDraw
 import pytest
 
-from gamelab import adaptation, agent, direct, motion, recovery, work
+from gamelab import adaptation, agent, contracts, direct, motion, recovery, work
 from gamelab.contracts import Budget, GoalSpec
 from gamelab.environments.android import AndroidSurface
 from gamelab.eval import android, measure, serve, talk
@@ -667,7 +667,14 @@ def test_what_will_be_done_is_said_from_the_goal_the_host_checked():
     said = talk.promise(asked, {"inputs": 300, "seconds": 900}, True)
     assert said.startswith("Royal Match에서 레벨 2개를 연달아 깨겠습니다.")
     assert "지금 화면에서 이어서" in said and "지면 거기서 멈춥니다" in said and "허락하신 것: 다시 하기" in said
-    assert "되돌릴 수 없는 이야기 선택지" in said and "900초" in said
+    assert "되돌릴 수 없는 이야기 선택지가 나오면 여쭤보고" in said and "900초" in said
+    assert "보상·길·상점·이벤트 선택은 나올 때 여쭤보고" in said
+    left = talk.promise({**asked, "goal": GoalSpec("levels", 2, left=frozenset({"path", "story"}))},
+                        {"inputs": 300, "seconds": 900}, True)
+    assert "지도의 길, 이야기 선택지: 묻지 않고 제가 고릅니다." in left and "그 밖의 보상" in left and "멈춰서" not in left
+    every = talk.promise({**asked, "goal": GoalSpec("levels", 2, left=frozenset(contracts.CHOICE_KINDS))},
+                         {"inputs": 300, "seconds": 900}, False)
+    assert "I make myself without asking" in every and "I ask you" not in every
     english = talk.promise({**asked, "goal": GoalSpec("reach_value", 1024, scope="new_game", choices="the kind way")},
                            {"inputs": 300, "seconds": 900}, False)
     assert "reaches 1024" in english and "start the game again" in english and "'the kind way'" in english
@@ -1330,7 +1337,22 @@ async def test_what_a_game_offers_is_asked_in_the_chat_and_the_next_words_are_th
     # the chat says what is offered and what would be taken with no answer
     assert told[-1]["about"] == "pick" and "Sword / Shield" in told[-1]["text"] and "'Sword'" in told[-1]["text"]
     # the next words typed go to the game, not to the sorter
-    assert demo.say("방패로") is None and await waiting == "방패로" and demo.picking is None
+    assert told[-1]["options"] == ["Sword", "Shield"] and told[-1]["mine"] == "Sword"
+    assert demo.say("방패로") is None and await waiting == {"answer": "방패로"} and demo.picking is None
+    # the card takes no more answers, and nothing can be left to the agent while nothing is asked
+    assert told[-1] == {"kind": "pick_over"} and demo.leave("kind") == "not_asking" and demo.leave("some") == "words"
+    # "leave this kind to you" on the card: no answer of the person's, the kind named to them
+    waiting = asyncio.get_running_loop().create_task(demo.pick({**asked, "kind": "path", "unanswered": "own"}))
+    await asyncio.sleep(0)
+    assert told[-1]["choice"] == "path" and told[-1]["named"] == "지도의 길"
+    assert demo.leave("kind") is None and await waiting == {"answer": None, "leave": "kind"}
+    assert [event["text"] for event in told if event.get("about") == "left"] == [
+        "알겠습니다. 이번 작업에서 지도의 길은(는) 묻지 않고 제가 고릅니다."]
+    # a story's choice says that with no answer nothing is chosen
+    waiting = asyncio.get_running_loop().create_task(demo.pick({**asked, "kind": "story", "unanswered": "handed_back"}))
+    await asyncio.sleep(0)
+    assert "답이 없으면 고르지 않고 여기서 멈춥니다" in told[-1]["text"]
+    assert demo.leave("all") is None and (await waiting)["leave"] == "all"
     # an agent that stops waiting leaves nothing behind
     waiting = asyncio.get_running_loop().create_task(demo.pick(asked))
     await asyncio.sleep(0)

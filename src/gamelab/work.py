@@ -162,6 +162,9 @@ async def play(surface: Any, model: Any, family_id: str | None, *, goal: GoalSpe
     # the game's routines, one book for every part: the steps one part's model taught are sent by code in the next
     # (PLAN §28)
     book = options.pop("book", None) or routine.Book()
+    # the kinds of choice the person left to the agent, one for every part too: what they say at one level's
+    # offer stands at the next (`agent.Leave`)
+    leave = options.pop("leave", None) or agent.Leave(goal.left)
     # whether the part before ended in a level lost: the next plays that level again
     again = False
     while ended is None:
@@ -177,14 +180,14 @@ async def play(surface: Any, model: Any, family_id: str | None, *, goal: GoalSpe
         # whatever was to be started again the host started before the work: each part plays on from the screen
         part = replace(goal, scope=Scope.CURRENT_GAME) if not levels else GoalSpec(
             "play_until_end", scope=Scope.CURRENT_GAME, stop_conditions=goal.stop_conditions,
-            allowed_meta_actions=goal.allowed_meta_actions, choices=goal.choices)
+            allowed_meta_actions=goal.allowed_meta_actions, choices=goal.choices, left=goal.left)
         began = time.monotonic()
         run, adapted = await agent.play(surface, model, family_id, goal=part, budget=left, cancel=cancel,
                                         watch=_Numbered(watch, used) if watch is not None and parts else watch,
                                         fresh=fresh and not parts, onward=levels,
                                         anew=goal.scope == Scope.NEW_GAME and not parts,
                                         counting=through + 1 if until and through is not None else None,
-                                        **{**options, "notes": notes, "book": book})
+                                        **{**options, "notes": notes, "book": book, "leave": leave})
         parts.append((run, adapted))
         lasted.append(round(time.monotonic() - began, 1))
         record = run.record

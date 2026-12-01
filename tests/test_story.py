@@ -1,8 +1,11 @@
 """A story played by the model's own inputs (PLAN §27, session T): the lines are moved on by the loop without
 asking, the model looks only where the story asks for a choice, and a choice that cannot be taken back is made
-only as the person said such choices are to be made; where they said nothing the work is handed back there.
+only as the person said such choices are to be made. Where they said nothing the person is asked, when someone
+watches the work (2026-12-01): their answer is what is pressed, or they leave such choices to the agent; with no one
+to ask and no answer the work is handed back there.
 The story here is a toy: a box of lines at the bottom that a tap moves on, and at one line two options in the
 middle, one of which must be pressed before the lines go on."""
+import asyncio
 from io import BytesIO
 import json
 
@@ -27,6 +30,7 @@ def quick(monkeypatch):
     monkeypatch.setattr(direct, "STILL_GAP_S", 0.0)
     monkeypatch.setattr(recovery, "SETTLE_S", 0.0)
     monkeypatch.setattr(agent, "LINE_WAIT_S", 0.0)
+    monkeypatch.setattr(agent, "CHOICE_WAIT_S", 0.2)
     monkeypatch.setattr(adaptation, "IDENTIFY_WAIT_S", 0.0)
 
 
@@ -124,9 +128,11 @@ class Teller:
         if self.fake.line >= ENDS_AT:
             answer["action"] = {"kind": "done", "end": "won"}
         elif self.fake.asking:
-            answer["action"] = {"kind": "tap", "at": [300, 125]}
+            # the first option, or the one the person said when they were asked
+            second = "nothing" in (context.get("person_said") or {}).get("answer", "")
+            answer["action"] = {"kind": "tap", "at": [300, 205 if second else 125]}
             answer["choice"] = {"asks": "What do you tell Mina?", "options": ["Tell her the truth", "Say nothing"],
-                                "picked": "Tell her the truth", "lasting": self.lasting}
+                                "picked": "Say nothing" if second else "Tell her the truth", "lasting": self.lasting}
         else:
             answer["action"] = {**LINE, **({"lines": BOX} if self.box else {})}
         return TurnResult(text=json.dumps(answer))
@@ -207,6 +213,63 @@ async def test_a_storys_line_is_kept_as_no_step_of_a_routine_and_nothing_is_sent
     assert [routine["learned"] for routine in made.get("routines", [])] in ([], [0])
 
 
+class Watcher:
+    """Someone watching the work who can be asked: answers with `answer`, or not at all when it is None."""
+
+    def __init__(self, answer):
+        self.answer, self.asked = answer, []
+
+    async def seen(self, png):
+        pass
+
+    async def sending(self, number, action, state, sent, observed_s):
+        pass
+
+    async def sent(self):
+        pass
+
+    async def pick(self, asked):
+        self.asked.append(asked)
+        if self.answer is None:
+            await asyncio.sleep(30)
+        return self.answer
+
+
+async def test_the_person_is_asked_of_such_a_choice_and_the_story_goes_on_with_what_they_said():
+    fake, watcher = Page(), Watcher("say nothing to her")
+    model, played, made = await told(fake, lasting=True, watch=watcher)
+    assert ending(played) == ("goal_reached", "won"), (played.record, made)
+    # the option the model gave first was not pressed: the second one, as the person said
+    assert fake.picked == 1 and fake.taps[ASKS_AT] == (300, 205) and "choice" not in made
+    assert len(watcher.asked) == 1 and watcher.asked[0]["kind"] == "story"
+    assert watcher.asked[0]["options"] == ["Tell her the truth", "Say nothing"] and watcher.asked[0]["unanswered"] == "handed_back"
+    assert made["choices"][0]["person_said"] == "say nothing to her" and made["choices"][0]["picked"] == "Say nothing"
+    assert made["asked"] == {"asked": 1, "answered": 1, "left": {}}
+    # the answer stands until the model has seen the story move on from the choice (a press that missed is made
+    # again without asking the person twice)
+    said = [context.get("person_said") for context in model.asked]
+    assert said[1] is None and said[2]["answer"] == "say nothing to her" and said[4] is None and len(said) == 5
+
+
+async def test_with_no_answer_in_time_such_a_choice_is_not_made_and_is_never_left_by_silence():
+    fake, watcher = Page(), Watcher(None)
+    model, played, made = await told(fake, lasting=True, watch=watcher)
+    assert ending(played) == ("stopped", "choice") and fake.picked is None and made["choice"]["sent"] is False
+    assert made["asked"] == {"asked": 1, "answered": 0, "left": {}}
+
+
+async def test_a_choice_left_to_the_agent_by_the_person_or_the_request_is_the_models_own():
+    fake, watcher = Page(), Watcher({"answer": None, "leave": "kind"})
+    model, played, made = await told(fake, lasting=True, watch=watcher)
+    assert ending(played) == ("goal_reached", "won") and fake.picked == 0 and len(watcher.asked) == 1
+    assert made["choices"][0]["left_by"] == "person" and made["asked"]["left"] == {"story": "person"}
+    fake, watcher = Page(), Watcher("say nothing to her")
+    model, played, made = await told(fake, lasting=True, goal=GoalSpec("play_until_end", left=frozenset({"story"})),
+                                     watch=watcher)
+    assert ending(played) == ("goal_reached", "won") and fake.picked == 0 and not watcher.asked
+    assert made["choices"][0]["left_by"] == "request" and model.asked[0]["goal"]["left"] == ["story"]
+
+
 class Asker:
     def __init__(self, answer):
         self.answer = answer
@@ -221,3 +284,13 @@ async def test_a_request_says_how_a_storys_choices_are_to_be_made():
     assert asked["goal"].choices == "착한 쪽으로" and asked["goal"].to_json()["choices"] == "착한 쪽으로"
     asked = await request.understand(Asker({**answer, "choices": None}), "story.example 이야기를 진행해줘")
     assert asked["goal"].choices is None and "choices" not in asked["goal"].to_json()
+
+
+async def test_a_request_says_which_kinds_of_choice_are_left_to_the_agent():
+    answer = {"url": "https://story.example/", "objective": "play_until_end", "leave": ["path", "shop", "moves", 3]}
+    asked = await request.understand(Asker(answer), "story.example 길이랑 상점은 알아서 골라줘")
+    assert asked["goal"].left == {"path", "shop"} and asked["goal"].to_json()["left"] == ["path", "shop"]
+    asked = await request.understand(Asker({**answer, "leave": "all"}), "story.example 전부 알아서 해줘")
+    assert asked["goal"].left == {"reward", "path", "shop", "event", "story"}
+    asked = await request.understand(Asker({**answer, "leave": None}), "story.example 진행해줘")
+    assert asked["goal"].left == frozenset() and "left" not in asked["goal"].to_json()

@@ -48,6 +48,11 @@ META_ACTIONS = {
 # what the person need not allow: a booster the game hands over for nothing and will not go on without (a
 # tutorial that waits for it to be used), as the model says of the input (`forced_free`). Nothing else is so
 FORCED_FREE = frozenset({"boosters"})
+# the kinds of choice that cannot be taken back, as the person is asked of them or leaves them to the agent: a
+# reward offered, the way on over a map, what to buy at a shop, an event's options (`direct.PICK_KINDS`), and a
+# story's choice that lasts (`STORY`)
+STORY = "story"
+CHOICE_KINDS = ("reward", "path", "shop", "event", STORY)
 # a stop condition the code checks itself: the work ends at the first level or game lost, even when `retry` is
 # allowed. Any other condition is the person's own words, told to every model that looks at the screen, which may
 # answer that it is met
@@ -108,17 +113,25 @@ class GoalSpec:
     # how the person wants a story's choices made, in their own words ("the kind way"); None when they said
     # nothing of it: a choice that cannot be taken back is then not made, the work is handed back there (PLAN §27)
     choices: str | None = None
+    # the kinds of choice that cannot be taken back (CHOICE_KINDS) the person left to the agent: it makes them by
+    # itself and asks nothing. Of every other kind the person is asked where someone watches the work, each time
+    # until they leave it (`agent.Leave`); none unless they said so
+    left: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         unknown = set(self.allowed_meta_actions) - set(META_ACTIONS)
         if unknown:
             raise ValueError(f"unknown meta actions: {sorted(unknown)}")
+        unknown = set(self.left) - set(CHOICE_KINDS)
+        if unknown:
+            raise ValueError(f"unknown kinds of choice: {sorted(unknown)}")
 
     def to_json(self) -> dict[str, Any]:
         return {"objective": str(self.objective), "target_value": self.target_value, "scope": str(self.scope),
                 "stop_conditions": list(self.stop_conditions),
                 "allowed_meta_actions": sorted(self.allowed_meta_actions), "budget_ref": self.budget_ref,
-                **({"choices": self.choices} if self.choices else {})}
+                **({"choices": self.choices} if self.choices else {}),
+                **({"left": sorted(self.left)} if self.left else {})}
 
 
 @dataclass(frozen=True)

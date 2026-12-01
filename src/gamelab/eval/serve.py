@@ -57,7 +57,7 @@ import time
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
-from .. import model as models, request
+from .. import agent, model as models, request
 from ..environments.android import AndroidSurface
 from ..environments.web import browser
 from ..execution import TAP_MS
@@ -186,8 +186,9 @@ class Watched:
                  progressed: Callable[[dict[str, Any]], None] | None = None, asker: Any = None) -> None:
         self.recorder, self.tell, self.progressed, self.asker = recorder, tell, progressed, asker
 
-    async def pick(self, asked: dict[str, Any]) -> str | None:
-        """The person is asked in the chat which of the things a game offers to take (`agent.Agent._ask_person`)."""
+    async def pick(self, asked: dict[str, Any]) -> Any:
+        """The person is asked in the chat which of the things a game offers to take, or how to choose in a story
+        (`agent.Agent._ask_person`): their words, or those with what they leave to the agent from then on."""
         return await self.asker(asked) if self.asker is not None else None
 
     def progress(self, event: dict[str, Any]) -> None:
@@ -362,6 +363,7 @@ class Demo:
         # the answer waited for when a game offers several things and the person is asked which to take (`pick`),
         # and whether the request being played was in Korean
         self.picking: asyncio.Future | None = None
+        self.picking_kind: str | None = None
         self.asked_ko = True
         # what `ask` took over from the game before, given back when the request is asked back instead of played
         self.before: dict[str, Any] | None = None
@@ -466,9 +468,24 @@ class Demo:
         self.tell({"kind": "said", "words": words})
         if self.picking is not None and not self.picking.done():
             # the answer to what the game offers: it goes to the game, not to the sorter
-            self.picking.set_result(words)
+            self.picking.set_result({"answer": words})
             return None
         asyncio.get_running_loop().create_task(self.talk(words))
+        return None
+
+    def leave(self, which: str) -> str | None:
+        """The asking card's "leave it to you": the agent's own pick is taken now, and choices of this kind
+        (`kind`) or of every kind (`all`) are not asked of again in this work (`agent.Leave`). Why not, when
+        nothing is being asked."""
+        if which not in (agent.LEAVE_KIND, agent.LEAVE_ALL):
+            return "words"
+        if self.picking is None or self.picking.done():
+            return "not_asking"
+        ko, kind = self.asked_ko, talk.CHOICE_KINDS.get(self.picking_kind or "", ("이런 선택", "such choices"))
+        self.tell({"kind": "said", "words": (("전부 맡김" if which == agent.LEAVE_ALL else f"{kind[0]}: 맡김") if ko else
+                                             ("leave all to you" if which == agent.LEAVE_ALL else f"leave {kind[1]} to you"))})
+        self.picking.set_result({"answer": None, "leave": which})
+        self.say_back(talk.left(which == agent.LEAVE_ALL, kind[0 if ko else 1], ko), "left")
         return None
 
     async def talk(self, words: str) -> None:
@@ -757,24 +774,33 @@ class Demo:
     def watching(self, recorder: measure.Recorder) -> Watched:
         return Watched(recorder, self.tell, self.progressed, self.pick)
 
-    async def pick(self, asked: dict[str, Any]) -> str | None:
-        """The game offers several things and one is taken: the chat says what is offered and what the agent
-        would take, and the next words typed are the answer. The agent waits only so long (it cancels this), and
-        then takes its own."""
+    async def pick(self, asked: dict[str, Any]) -> dict[str, Any]:
+        """The game offers several things and one is taken, or a story asks for a choice that cannot be taken back:
+        the chat says what is offered and what the agent would take, as a card with the options and with "leave
+        this kind to you" and "leave all to you" (`leave`). The next words typed, or the option pressed, are the
+        answer. The agent waits only so long (it cancels this), and then takes its own; at a story's choice it
+        hands the work back instead (`asked["unanswered"]`)."""
         ko = self.asked_ko
         foreseen = asked.get("foreseen") or []
         options = " / ".join(f"{name} ({foreseen[index]})" if index < len(foreseen) and foreseen[index] else name
                              for index, name in enumerate(asked["options"]))
-        mine = asked.get("picked") or "?"
-        self.picking = asyncio.get_running_loop().create_future()
-        self.say_back((f"{asked['asks'] or '무엇을 가질까요?'} {options}. 답이 없으면 '{mine}'을(를) 고릅니다"
-                       + (f" ({asked['why']})" if asked.get("why") else "") + ".") if ko else
-                      (f"{asked['asks'] or 'Which one?'} {options}. With no answer I take '{mine}'"
-                       + (f" ({asked['why']})" if asked.get("why") else "") + "."), "pick", options=asked["options"])
+        mine, stops = asked.get("picked") or "?", asked.get("unanswered") == "handed_back"
+        why = f" ({asked['why']})" if asked.get("why") else ""
+        self.picking, self.picking_kind = asyncio.get_running_loop().create_future(), asked.get("kind")
+        self.say_back((f"{asked['asks'] or '무엇을 고를까요?'} {options}. " + (
+                           f"답이 없으면 고르지 않고 여기서 멈춥니다. 맡기시면 '{mine}'을(를) 고릅니다." if stops else
+                           f"답이 없으면 '{mine}'을(를) 고릅니다{why}.")) if ko else
+                      (f"{asked['asks'] or 'Which one?'} {options}. " + (
+                           f"With no answer I do not choose and stop here. Left to me, I take '{mine}'." if stops else
+                           f"With no answer I take '{mine}'{why}.")), "pick", options=asked["options"],
+                      choice=asked.get("kind"), named=talk.CHOICE_KINDS.get(asked.get("kind") or "", ("", ""))[0 if ko else 1],
+                      mine=asked.get("picked"))
         try:
             return await self.picking
         finally:
-            self.picking = None
+            self.picking = self.picking_kind = None
+            # the card takes no answer any more: answered, left, or waited out
+            self.tell({"kind": "pick_over"})
 
     async def web_game(self, asked: dict[str, Any], name: str, cancel: asyncio.Event) -> dict[str, Any]:
         args = self.game_args(web.configure, asked)
@@ -1057,6 +1083,17 @@ class Demo:
                 return http.json_response({"refused": why}, status=429)
             return http.json_response({"said": True}, status=202)
 
+        async def leave(req: Any) -> Any:
+            # the asking card's "leave this kind to you" and "leave all to you"
+            try:
+                which = (await req.json()).get("leave")
+            except (ValueError, AttributeError):
+                which = None
+            why = self.leave(which) if isinstance(which, str) else "words"
+            if why is not None:
+                return http.json_response({"refused": why}, status=400 if why == "words" else 409)
+            return http.json_response({"left": which}, status=202)
+
         async def stop(req: Any) -> Any:
             return http.json_response({"stopping": True}, status=202) if self.stop() else \
                 http.json_response({"refused": "idle"}, status=409)
@@ -1102,6 +1139,7 @@ class Demo:
         # what is typed into the chat: sorted there into a game, a question or a stop (`/ask` and `/stop` stay: a
         # game asked for in so many words and the stop button need no model question and no chat of the day)
         app.router.add_post("/say", say)
+        app.router.add_post("/leave", leave)
         app.router.add_post("/stop", stop)
         app.router.add_post("/emulator", emulator)
         app.router.add_post("/touch", touch)

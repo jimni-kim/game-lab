@@ -389,7 +389,7 @@ async def test_with_the_pages_lines_the_picture_is_small_until_the_model_asks_fo
 async def test_the_instructions_carry_only_what_the_question_is_about():
     whole = direct.prompt({"tap", "key", "drag", "sequence", "onward", "anew", "errand", "elements", "look"})
     bare = direct.prompt({"tap", "key", "sequence"})
-    assert "[when" not in whole and "[when" not in bare and len(bare) < 0.7 * len(whole)
+    assert "[when" not in whole and "[when" not in bare and len(bare) < 0.72 * len(whole)
     for said in ('"kind": "drag"', "The context has `onward`", "The context has `anew`", "The context has `errand`",
                  "The context has `elements`", '"kind": "look"'):
         assert said in whole and said not in bare

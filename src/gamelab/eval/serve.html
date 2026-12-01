@@ -52,6 +52,9 @@
   .theirs.progress { font-size: 13px; color: var(--muted); background: transparent; border: 1px dashed var(--line); }
   .theirs.refused { color: var(--stop); }
   .theirs.end { font-weight: 600; }
+  .bubble .card { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .bubble .card button { padding: 6px 12px; font-size: 14px; white-space: normal; text-align: left; }
+  .bubble .card button.leave { color: var(--ink); background: var(--panel); border: 1px solid var(--line); }
   .waiting { align-self: flex-start; color: var(--muted); font-size: 13px; }
   form { display: flex; gap: 8px; padding: 10px; border-top: 1px solid var(--line); }
   textarea { flex: 1; min-width: 0; resize: none; height: 44px; max-height: 120px; padding: 10px 12px; font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; }
@@ -107,7 +110,26 @@
     return item;
   };
   const near = () => talk.scrollHeight - talk.scrollTop - talk.clientHeight < 80;
-  const bubble = (text, side, about, at) => {
+  // the card of a choice asked of the person (`pick`): each option, and "leave it to you" for this kind or for all.
+  // It takes one answer, and none once the agent stopped waiting (`pick_over`)
+  let card = null;
+  const closeCard = () => { if (card) for (const button of card.children) button.disabled = true; card = null; };
+  const choices = (event) => {
+    closeCard();
+    card = document.createElement("div");
+    card.className = "card";
+    const add = (label, kind, press) => {
+      const button = document.createElement("button");
+      button.type = "button"; button.textContent = label; button.className = kind;
+      button.addEventListener("click", () => { closeCard(); press(); });
+      card.append(button);
+    };
+    for (const option of event.options || []) add(option, "option", () => post("/say", { words: option }));
+    add(event.named ? `${event.named}: 앞으로 맡김` : "이 종류는 앞으로 맡김", "leave", () => post("/leave", { leave: "kind" }));
+    add("전부 맡김", "leave", () => post("/leave", { leave: "all" }));
+    return card;
+  };
+  const bubble = (text, side, about, at, more) => {
     hint.remove();
     const follow = near();
     const item = document.createElement("div");
@@ -115,6 +137,7 @@
     const when = document.createElement("small");
     when.textContent = clock(at);
     item.append(text, when);
+    if (more) item.append(more);
     if (waiting && side === "theirs") { waiting.remove(); waiting = null; }
     talk.append(item);
     if (follow || side === "mine") talk.scrollTop = talk.scrollHeight;
@@ -132,7 +155,7 @@
   const reasons = { busy: "다른 판이 도는 중", day_limit: "오늘 판 수 한도", chat_limit: "오늘 대화 한도", words: "말이 비었거나 너무 김",
                     no_game: "주소나 설치된 앱을 찾지 못함", web_only: "지금은 웹 주소가 있는 요청만 받음", not_public: "공개 주소가 아님", in_use: "다른 실행이 기기를 쓰는 중", idle: "도는 판이 없음",
                     touch_off: "서버가 화면 조작을 받지 않음", playing: "판이 도는 중", device_off: "기기가 켜져 있지 않음",
-                    input: "보낸 값이 맞지 않음", failed: "기기에 보내지 못함" };
+                    input: "보낸 값이 맞지 않음", failed: "기기에 보내지 못함", not_asking: "지금 묻고 있는 선택이 없음" };
   // a refusal of an input from the screen: "busy" there is the input before it still on its way, not a game
   const touchReasons = { ...reasons, busy: "앞의 입력이 아직 가는 중" };
   const progress = (e) => e.what === "identified" ? `식별: ${e.falling ? "떨어지는 블록" : (e.candidates || []).join(", ") || "계열 없음"}`
@@ -173,7 +196,8 @@
     switch (event.kind) {
       case "status": setState(event); break;
       case "said": bubble(event.words, "mine", "", event.at); wait(); break;
-      case "reply": bubble(event.text, "theirs", event.about, event.at); break;
+      case "reply": bubble(event.text, "theirs", event.about, event.at, event.about === "pick" ? choices(event) : null); break;
+      case "pick_over": closeCard(); break;
       case "sorted": break;
       case "asked": log.replaceChildren(); logged = 0; last = null; say(`요청: ${event.words}`, "", event.at); break;
       case "understood": say(event.url ? `웹: ${event.url} · ${goal(event.goal)}` : `앱: ${event.app} · ${goal(event.goal)}`
@@ -212,7 +236,7 @@
     const socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
     socket.binaryType = "blob";
     // everything is sent again on a new connection: what was shown is cleared first
-    socket.onopen = () => { talk.replaceChildren(hint); log.replaceChildren(); logged = 0; last = null; waiting = null; };
+    socket.onopen = () => { talk.replaceChildren(hint); log.replaceChildren(); logged = 0; last = null; waiting = null; card = null; };
     socket.onmessage = (message) => typeof message.data === "string" ? told(JSON.parse(message.data)) : frame(message.data);
     socket.onclose = () => { state.textContent = "연결 끊김, 다시 연결 중"; state.className = ""; setTimeout(connect, 2000); };
   };

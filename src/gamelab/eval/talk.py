@@ -102,6 +102,38 @@ def _goal(goal: dict[str, Any], ko: bool) -> str:
             else "play the game on the screen to its end (in a game of levels, the level now on it)")
 
 
+# the kinds of choice that cannot be taken back (`contracts.CHOICE_KINDS`), as they are named to the person
+CHOICE_KINDS = {"reward": ("보상", "rewards"), "path": ("지도의 길", "ways on a map"), "shop": ("상점", "shops"),
+                "event": ("이벤트", "events"), "story": ("이야기 선택지", "a story's choices")}
+
+
+def _choosing(goal: dict[str, Any], ko: bool) -> list[str]:
+    """How the choices that cannot be taken back are made: as the person said (a story's), by the agent where they
+    left a kind to it (`GoalSpec.left`), else by asking them."""
+    left = [kind for kind in CHOICE_KINDS if kind in (goal.get("left") or ())]
+    policy = goal.get("choices")
+    lines = [(f"이야기 선택지는 '{policy}'대로 고릅니다." if ko else f"A story's choices are made as you said: '{policy}'.")] \
+        if policy else []
+    mine = [CHOICE_KINDS[kind][0 if ko else 1] for kind in left if not (policy and kind == "story")]
+    if len(left) == len(CHOICE_KINDS):
+        lines.append(f"되돌릴 수 없는 선택({', '.join(mine)})은 묻지 않고 제가 고릅니다." if ko
+                     else f"Choices that cannot be taken back ({', '.join(mine)}) I make myself without asking.")
+        return lines
+    if mine:
+        lines.append(f"{', '.join(mine)}: 묻지 않고 제가 고릅니다." if ko
+                     else f"I choose {', '.join(mine)} myself without asking.")
+    if not {"reward", "path", "shop", "event"} <= set(left):
+        lines.append(("그 밖의 " if mine else "") + "보상·길·상점·이벤트 선택은 나올 때 여쭤보고(답하실 때 앞으로 맡기실 수도 "
+                     "있습니다), 답이 없으면 제가 고릅니다." if ko else
+                     ("At any other" if mine else "At a") + " choice of a reward, a way on a map, a shop or an event I ask "
+                     "you (you may leave them to me when you answer); with no answer I take my own pick.")
+    if not policy and "story" not in left:
+        lines.append("되돌릴 수 없는 이야기 선택지가 나오면 여쭤보고, 답이 없으면 고르지 않고 멈춰서 알려 드립니다." if ko else
+                     "At a story's choice that cannot be taken back I ask you; with no answer I do not choose: I stop "
+                     "there and tell you.")
+    return lines
+
+
 def promise(asked: dict[str, Any], limits: dict[str, Any], ko: bool) -> str:
     """What will be done, and how far, from the request as the host read and checked it (`request.understand`):
     the place, the goal and its number, where it starts, when it stops short, what beside the board it may use,
@@ -128,8 +160,7 @@ def promise(asked: dict[str, Any], limits: dict[str, Any], ko: bool) -> str:
                                              "코드가 두는 동안에는 확인되지 않습니다.")
         allowed = [META[name][0] for name in goal.get("allowed_meta_actions") or () if name in META]
         lines.append(f"허락하신 것: {', '.join(allowed)}." if allowed else "부스터·재화·이어하기·다시 하기는 쓰지 않습니다.")
-        lines.append(f"이야기 선택지는 '{goal['choices']}'대로 고릅니다." if goal.get("choices")
-                     else "되돌릴 수 없는 이야기 선택지가 나오면 고르지 않고 멈춰서 알려 드립니다.")
+        lines += _choosing(goal, ko)
         lines.append(f"한도는 입력 {limits['inputs']}번, {limits['seconds']:g}초입니다.")
     else:
         lines = [f"On {where}" + (f", {game}" if game else "") + ": I will "
@@ -147,8 +178,7 @@ def promise(asked: dict[str, Any], limits: dict[str, Any], ko: bool) -> str:
         allowed = [META[name][1] for name in goal.get("allowed_meta_actions") or () if name in META]
         lines.append(f"You allowed: {', '.join(allowed)}." if allowed
                      else "I use no boosters, currency, continues or retries.")
-        lines.append(f"A story's choices are made as you said: '{goal['choices']}'." if goal.get("choices")
-                     else "A story's choice that cannot be taken back is not made: I stop there and tell you.")
+        lines += _choosing(goal, ko)
         lines.append(f"The budget is {limits['inputs']} inputs and {limits['seconds']:g} seconds.")
     return " ".join(lines)
 
@@ -286,6 +316,15 @@ REFUSED = {
     "error": ("오류로 끝났습니다", "It ended in an error"),
     "no_answer": ("지금은 답하지 못했습니다(모델 질문이 실패함).", "I could not answer just now (the model question failed)."),
 }
+
+
+def left(every: bool, kind: str, ko: bool) -> str:
+    """What is said when the person, asked of a choice, leaves such choices to the agent: of that kind, or all."""
+    if every:
+        return ("알겠습니다. 이번 작업에서는 되돌릴 수 없는 선택을 묻지 않고 제가 고릅니다." if ko else
+                "Understood: for the rest of this work I make the choices that cannot be taken back myself.")
+    return (f"알겠습니다. 이번 작업에서 {kind}은(는) 묻지 않고 제가 고릅니다." if ko else
+            f"Understood: for the rest of this work I choose {kind} myself.")
 
 
 def said(name: str, ko: bool, detail: str = "") -> str:

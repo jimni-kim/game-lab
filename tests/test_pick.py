@@ -1,5 +1,7 @@
-"""Several things offered of which one is taken (a reward after a fight): the person is asked where someone watches
-the work, and with no answer in time, or no one to ask, the model's own pick is sent (2026-11-24, the person)."""
+"""Several things offered of which one is taken (a reward after a fight, a way on a map): the person is asked where
+someone watches the work, and with no answer in time, or no one to ask, the model's own pick is sent (2026-11-24,
+the person). Whoever is asked may leave such choices to the agent from then on, of that kind or of all, and so may
+the request; a kind no one answered of is left too (2026-12-01, the person)."""
 import asyncio
 import json
 
@@ -97,7 +99,7 @@ class Wayfinder:
     floors, the right one on odd ones. Looks back when asked."""
 
     def __init__(self, game):
-        self.game, self.reviews = game, []
+        self.game, self.reviews, self.plays = game, [], []
 
     async def complete(self, request):
         context = json.loads(request.messages[0].content[0]["text"])
@@ -108,6 +110,7 @@ class Wayfinder:
             return TurnResult(text=json.dumps({"went": "climbed", "cost": "the left way", "lessons": ["Go right at a fork"]}))
         if not context.get("play"):
             return TurnResult(text=json.dumps({"screen": "other", "fits": False}))
+        self.plays.append(context)
         if self.game.floor >= 4:
             return TurnResult(text=json.dumps({"situation": "the top", "scene": "result", "action": {"kind": "done", "end": "won"}}))
         left = self.game.floor % 2 == 0
@@ -125,12 +128,13 @@ class Wayfinder:
 async def test_a_way_on_a_map_is_kept_with_what_was_foreseen_and_what_came_after():
     game, watcher = Tower(), Watcher("the right door please")
     model = Wayfinder(game)
-    played, made = await play(game, model, None, goal=GoalSpec("play_until_end"), budget=Budget(20, 1, 60),
-                              watch=watcher, review=True)
+    played, made = await play(game, model, None, goal=GoalSpec("play_until_end", left=frozenset({"path"})),
+                              budget=Budget(20, 1, 60), watch=watcher, review=True)
     assert played.record["outcome"] == "goal_reached"
-    # a way on a map is no offer of rewards: no one is asked, and each fork is kept as it was chosen
+    # the request left the ways on a map to the agent: no one is asked, and each fork is kept as it was chosen
     picks = made["picks"]
     assert not watcher.asked and [one["picked"][:5] for one in picks] == ["left:", "right", "left:", "right"]
+    assert model.plays[0]["goal"]["left"] == ["path"] and "asked" not in made
     first = picks[0]
     assert first["kind"] == "path" and first["options"] == ["left: an elite", "right: a shop"]
     assert first["foreseen"] == ["about 3 health lost, a relic", "1 health lost, coins can be spent"]
@@ -166,3 +170,73 @@ async def test_an_answer_that_is_no_input_is_told_with_the_next_question():
     assert played.record["outcome"] == "goal_reached"
     told = model.plays[1]["history"][-1]
     assert told["action"] == {"kind": "key"} and told["refused"].startswith("not sent") and told["screen_changed"] is False
+
+
+class Resting(Model):
+    """The same climb with a look around between the floors: each floor's doors are an offer of their own."""
+
+    async def complete(self, request):
+        context = json.loads(request.messages[0].content[0]["text"])
+        if context.get("play") and 0 < self.game.floor < 3 and getattr(self, "rested", 0) != self.game.floor:
+            self.rested = self.game.floor
+            self.plays.append(context)
+            return TurnResult(text=json.dumps({"situation": f"a landing before floor {self.game.floor}", "scene": "popup",
+                                               "expect": "nothing", "action": {"kind": "wait", "ms": 10}}))
+        return await super().complete(request)
+
+
+async def climbed(answer, goal=GoalSpec("play_until_end")):
+    game, watcher = Tower(), Watcher(answer)
+    model = Resting(game)
+    played, made = await play(game, model, None, goal=goal, budget=Budget(30, 1, 60), watch=watcher)
+    assert played.record["outcome"] == "goal_reached", played.record
+    return game, watcher, made
+
+
+async def test_the_person_is_asked_at_each_offer_until_they_leave_that_kind_to_the_agent():
+    game, watcher, made = await climbed("the right door please")
+    assert len(watcher.asked) == 3 and game.hp == 20 - 3 and made["asked"] == {"asked": 3, "answered": 3, "left": {}}
+    assert watcher.asked[0]["kind"] == "reward" and watcher.asked[0]["unanswered"] == "own"
+    # their answer and "leave rewards to you": the right door once, then the model's own with no one asked
+    game, watcher, made = await climbed({"answer": "the right door please", "leave": "kind"})
+    assert len(watcher.asked) == 1 and game.hp == 20 - 1 - 3 - 3
+    assert made["asked"] == {"asked": 1, "answered": 1, "left": {"reward": "person"}}
+    assert [one.get("person_said") for one in made["picks"]] == ["the right door please", None, None]
+
+
+async def test_everything_left_to_the_agent_with_no_answer_takes_its_own_pick_now_and_asks_nothing_more():
+    game, watcher, made = await climbed({"answer": None, "leave": "all"})
+    assert len(watcher.asked) == 1 and game.hp == 20 - 9
+    assert made["asked"]["answered"] == 0 and set(made["asked"]["left"]) == set(direct.PICK_KINDS) | {"story"}
+    assert set(made["asked"]["left"].values()) == {"person"}
+
+
+async def test_a_kind_no_one_answered_of_is_not_asked_of_again():
+    game, watcher, made = await climbed(None)
+    assert len(watcher.asked) == 1 and game.hp == 20 - 9
+    assert made["asked"] == {"asked": 1, "answered": 0, "left": {"reward": "unanswered"}}
+
+
+async def test_a_kind_the_request_left_is_never_asked_of_and_the_leaving_stands_for_every_part_of_a_work():
+    game, watcher, made = await climbed("the right door please", GoalSpec("play_until_end", left=frozenset({"reward"})))
+    assert not watcher.asked and game.hp == 20 - 9 and "asked" not in made
+    # one `Leave` for all the parts of a work: what the person said at one part's offer stands at the next
+    leave = agent.Leave()
+    for expected in (1, 0):
+        game, watcher = Tower(), Watcher({"answer": "the right door please", "leave": "kind"})
+        await play(game, Resting(game), None, goal=GoalSpec("play_until_end"), budget=Budget(30, 1, 60), watch=watcher,
+                   leave=leave)
+        assert len(watcher.asked) == expected
+    assert leave.account == {"asked": 1, "answered": 1, "left": {"reward": "person"}}
+    with pytest.raises(ValueError):
+        GoalSpec("play_until_end", left=frozenset({"moves"}))
+
+
+async def test_a_work_stopped_while_the_person_is_waited_for_ends_there_and_leaves_nothing_by_silence(monkeypatch):
+    monkeypatch.setattr(agent, "PICK_WAIT_S", 30.0)
+    game, watcher, cancel = Tower(), Watcher(None), asyncio.Event()
+    asyncio.get_running_loop().call_later(0.2, cancel.set)
+    played, made = await asyncio.wait_for(play(game, Model(game), None, goal=GoalSpec("play_until_end"),
+                                               budget=Budget(20, 1, 60), watch=watcher, cancel=cancel), 5)
+    assert (played.record["outcome"], played.record["reason"]) == ("budget_exhausted", "cancelled")
+    assert game.floor == 0 and made["asked"] == {"asked": 1, "answered": 0, "left": {}}

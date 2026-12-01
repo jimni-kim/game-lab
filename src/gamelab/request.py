@@ -7,7 +7,8 @@ names neither is not taken. The words about the game go on to the loop as its `h
 
 The answer also gives the reach of the work (PLAN §25, R1 and R2): whether it goes on from the screen as it
 stands or starts the game again, when to stop short of the objective, which things beside the board that
-cost something the person allowed, and how the person wants a story's choices made (`choices`; PLAN §27). A permission is taken only by its name among `META_ACTIONS`; none is the
+cost something the person allowed, how the person wants a story's choices made (`choices`; PLAN §27) and which
+kinds of choice that cannot be taken back they leave to the agent without being asked (`leave`). A permission is taken only by its name among `META_ACTIONS`; none is the
 default, and stopping is the person's to say in their own words.
 
 A request may go on from the game played last (`last`: "ten levels more", "up to level 10"): the model says so
@@ -24,7 +25,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from . import resources, routine
-from .contracts import LOST, META_ACTIONS, OBJECTIVES, GoalSpec, Scope
+from .contracts import CHOICE_KINDS, LOST, META_ACTIONS, OBJECTIVES, GoalSpec, Scope
 from .model import Model, Msg, TurnRequest
 
 ASK_TOKENS, ASK_TIMEOUT_S = 1000, 60.0
@@ -122,7 +123,7 @@ async def understand(model: Model, words: str, apps: list[dict[str, Any]] | None
             "wait": answer.get("wait") is True,
             "goal": GoalSpec(objective, target if objective != "play_until_end" else None, scope=_scope(answer.get("scope")),
                              stop_conditions=_stops(answer.get("stop")), allowed_meta_actions=_allowed(answer.get("allowed")),
-                             choices=_choices(answer.get("choices"))),
+                             choices=_choices(answer.get("choices")), left=_left(answer.get("leave"))),
             "hint": hint,
             # the request goes on with the game played last
             "same": same,
@@ -164,6 +165,14 @@ def _stops(value: Any) -> tuple[str, ...]:
 def _choices(value: Any) -> str | None:
     """How the request wants a story's choices made, in its own words; None when it says nothing of it."""
     return value.strip()[:CHOICES_MOST] if isinstance(value, str) and value.strip() else None
+
+
+def _left(value: Any) -> frozenset[str]:
+    """The kinds of choice the request leaves to the agent, those the host knows; "all" is every kind."""
+    if value == "all":
+        return frozenset(CHOICE_KINDS)
+    return frozenset(kind for kind in value if isinstance(kind, str) and kind in CHOICE_KINDS) \
+        if isinstance(value, list) else frozenset()
 
 
 def _allowed(value: Any) -> frozenset[str]:
